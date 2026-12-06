@@ -1,5 +1,6 @@
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -18,20 +19,77 @@ use crate::server_auth::{self, AclConfig, AuthIdentity};
 
 pub(crate) const SEPARATOR: &str = "__";
 
+/// Replace every character outside `[A-Za-z0-9_-]` with `_` so exposed MCP tool
+/// names remain valid across strict harnesses (Antigravity drops tools with `.`
+/// or other punctuation outside this set).
+pub(crate) fn sanitize_tool_segment(segment: &str) -> String {
+    segment
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn short_tool_hash(server_name: &str, original_name: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(server_name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(original_name.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3]
+    )
+}
+
+fn disambiguated_tool_name(
+    base: &str,
+    server_name: &str,
+    original_name: &str,
+    taken: &HashMap<String, (String, String)>,
+    reserved: &HashSet<&str>,
+) -> String {
+    let hash = short_tool_hash(server_name, original_name);
+    let candidate = format!("{base}_{hash}");
+    if !taken.contains_key(&candidate) && !reserved.contains(candidate.as_str()) {
+        return candidate;
+    }
+    for n in 2usize.. {
+        let candidate = format!("{base}_{hash}_{n}");
+        if !taken.contains_key(&candidate) && !reserved.contains(candidate.as_str()) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded counter always finds an unused suffix")
+}
+
 /// Extract the backend server name from a namespaced identifier (e.g.
 /// `"gh__issue"` → `"gh"`).  Returns `None` when the name contains no
 /// separator or the prefix does not match any configured backend — callers
 /// should fall back to full discovery in that case.
 pub(crate) fn infer_backend_name<'a>(
     name: &'a str,
-    configs: &HashMap<String, ServerConfig>,
+    configs: &'a HashMap<String, ServerConfig>,
 ) -> Option<&'a str> {
     let (prefix, _) = name.split_once(SEPARATOR)?;
-    if configs.contains_key(prefix) {
-        Some(prefix)
-    } else {
-        None
+    if let Some((key, _)) = configs.get_key_value(prefix) {
+        return Some(key.as_str());
     }
+    let mut matched: Option<&str> = None;
+    for key in configs.keys() {
+        if sanitize_tool_segment(key) == prefix {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(key.as_str());
+        }
+    }
+    matched
 }
 
 /// The methods this proxy routes, grouped under the capability that owns
@@ -369,7 +427,10 @@ impl ConfigDiff {
 pub(crate) struct ProxyServer {
     pub(crate) configs: HashMap<String, ServerConfig>,
     pub(crate) backends: HashMap<String, BackendState>,
-    pub(crate) tool_map: HashMap<String, (String, String)>, // namespaced -> (server, original_name)
+    pub(crate) tool_map: HashMap<String, (String, String)>, // exposed namespaced -> (server, original_name)
+    /// Backwards-compatible lookup from unsanitized `server__original` to the
+    /// exposed sanitized tool name, so callers holding raw names still resolve.
+    pub(crate) raw_tool_aliases: HashMap<String, String>,
     pub(crate) tools: Vec<Tool>,
     pub(crate) resource_map: HashMap<String, (String, String)>, // namespaced_uri -> (server, original_uri)
     pub(crate) resources: Vec<Resource>,
@@ -425,6 +486,7 @@ impl ProxyServer {
             configs,
             backends: HashMap::new(),
             tool_map: HashMap::new(),
+            raw_tool_aliases: HashMap::new(),
             tools: Vec::new(),
             resource_map: HashMap::new(),
             resources: Vec::new(),
@@ -536,11 +598,52 @@ impl ProxyServer {
             .and_then(|c| c.tool_acl())
             .filter(|o| !o.read.is_empty() || !o.write.is_empty())
             .cloned();
-        for tool in tools {
-            let namespaced = format!("{server_name}{SEPARATOR}{}", tool.name);
-            if self.tool_map.contains_key(&namespaced) {
-                continue;
+
+        // Deduplicate exact repeats within `tools` (heals duplicate cache entries).
+        let mut seen_orig: HashSet<&str> = HashSet::new();
+        let unique_tools: Vec<&Tool> = tools
+            .iter()
+            .filter(|t| seen_orig.insert(t.name.as_str()))
+            .collect();
+
+        let sanitized_server = sanitize_tool_segment(server_name);
+        // If another configured server literally has the sanitized name, keep
+        // the unsuffixed namespace for that clean server regardless of discovery order.
+        let server_collides_with_clean_config =
+            sanitized_server != server_name && self.configs.contains_key(&sanitized_server);
+
+        let prepared: Vec<(&Tool, String, String, bool)> = unique_tools
+            .into_iter()
+            .map(|tool| {
+                let raw = format!("{server_name}{SEPARATOR}{}", tool.name);
+                let base = format!(
+                    "{sanitized_server}{SEPARATOR}{}",
+                    sanitize_tool_segment(&tool.name)
+                );
+                let is_clean = base == raw;
+                (tool, raw, base, is_clean)
+            })
+            .collect();
+
+        let mut base_counts: HashMap<&str, usize> = HashMap::new();
+        let mut clean_bases: HashSet<&str> = HashSet::new();
+        for (_, _, base, is_clean) in &prepared {
+            *base_counts.entry(base.as_str()).or_insert(0) += 1;
+            if *is_clean {
+                clean_bases.insert(base.as_str());
             }
+        }
+
+        for (tool, raw, base, is_clean) in &prepared {
+            let can_use_base = !self.tool_map.contains_key(base.as_str())
+                && (*is_clean
+                    || (base_counts.get(base.as_str()).copied().unwrap_or(0) == 1
+                        && !server_collides_with_clean_config));
+            let namespaced = if can_use_base {
+                base.clone()
+            } else {
+                disambiguated_tool_name(base, server_name, &tool.name, &self.tool_map, &clean_bases)
+            };
             let description = match &tool.description {
                 Some(desc) => Some(format!("[{server_name}] {desc}")),
                 None => Some(format!("[{server_name}]")),
@@ -549,6 +652,13 @@ impl ProxyServer {
                 namespaced.clone(),
                 (server_name.to_string(), tool.name.clone()),
             );
+            if raw != &namespaced
+                && !self.tool_map.contains_key(raw.as_str())
+                && !self.raw_tool_aliases.contains_key(raw.as_str())
+            {
+                self.raw_tool_aliases
+                    .insert(raw.clone(), namespaced.clone());
+            }
             // Classify against raw tool (with annotations + original description).
             // Consult the persistent cache first — overrides are NEVER cached,
             // so re-classify when an override is defined for this server.
@@ -611,6 +721,8 @@ impl ProxyServer {
         let owned = keys_owned_by(&self.tool_map, server_name);
         self.tools.retain(|t| !owned.contains(&t.name));
         self.classifications.retain(|k, _| !owned.contains(k));
+        self.raw_tool_aliases
+            .retain(|_, exposed| !owned.contains(exposed));
         self.tool_map.retain(|_, (server, _)| server != server_name);
     }
 
@@ -1173,7 +1285,22 @@ impl ProxyServer {
             }
         };
 
-        let (server_name, original_name) = match self.tool_map.get(&tool_name) {
+        let canonical_name = if self.tool_map.contains_key(&tool_name) {
+            tool_name.as_str()
+        } else if let Some(alias) = self.raw_tool_aliases.get(&tool_name) {
+            alias.as_str()
+        } else {
+            return Err((
+                None,
+                JsonRpcResponse::error(
+                    id.clone(),
+                    error_codes::INVALID_PARAMS,
+                    &format!("unknown tool: {tool_name}"),
+                ),
+            ));
+        };
+
+        let (server_name, original_name) = match self.tool_map.get(canonical_name) {
             Some(mapping) => mapping.clone(),
             None => {
                 return Err((
@@ -1187,14 +1314,14 @@ impl ProxyServer {
             }
         };
 
-        let classification = self.classifications.get(&tool_name);
+        let classification = self.classifications.get(canonical_name);
         let ctx = server_auth::ToolContext {
             server_alias: &server_name,
             tool_name: &original_name,
             classification,
         };
 
-        let decision = server_auth::is_tool_allowed(identity, &tool_name, acl, Some(&ctx));
+        let decision = server_auth::is_tool_allowed(identity, canonical_name, acl, Some(&ctx));
         if !decision.allowed {
             return Err((
                 Some(decision),
@@ -2804,5 +2931,214 @@ mod tests {
             Some("h1")
         );
         assert!(server.is_backend_undiscovered("new"));
+    }
+
+    fn is_cross_harness_safe(name: &str) -> bool {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    }
+
+    #[test]
+    fn register_tools_sanitizes_disallowed_chars_and_preserves_reverse_mapping() {
+        let mut server = test_server_with_configs(&["blockfield-cp", "dokploy"]);
+        let bf_tools: Vec<Tool> = [
+            "command",
+            "settings.read",
+            "ai.keys.list",
+            "workshop.reset_decide",
+            "ns/op:v1 beta",
+        ]
+        .iter()
+        .map(|n| serde_json::from_value(json!({"name": n})).unwrap())
+        .collect();
+        let dk_tools: Vec<Tool> =
+            vec![serde_json::from_value(json!({"name": "application-one"})).unwrap()];
+
+        server.register_tools("blockfield-cp", &bf_tools);
+        server.register_tools("dokploy", &dk_tools);
+
+        // Every exposed tool name is strictly [A-Za-z0-9_-].
+        for t in &server.tools {
+            assert!(
+                is_cross_harness_safe(&t.name),
+                "exposed tool name {:?} contains disallowed chars",
+                t.name
+            );
+        }
+
+        // Clean names stay byte-identical; dotted/punctuation names map to _.
+        assert!(server.tool_map.contains_key("dokploy__application-one"));
+        assert!(server.tool_map.contains_key("blockfield-cp__command"));
+        assert!(server.tool_map.contains_key("blockfield-cp__settings_read"));
+        assert!(server.tool_map.contains_key("blockfield-cp__ai_keys_list"));
+        assert!(server
+            .tool_map
+            .contains_key("blockfield-cp__workshop_reset_decide"));
+        assert!(server.tool_map.contains_key("blockfield-cp__ns_op_v1_beta"));
+
+        // tools/call with sanitized name forwards the exact original name to upstream.
+        let id = json!(1);
+        let anon = AuthIdentity::anonymous();
+        let (srv, orig, params, _) = server
+            .resolve_tool_call(
+                &id,
+                Some(json!({"name": "blockfield-cp__settings_read", "arguments": {"includeCatalog": true}})),
+                &anon,
+                &None,
+            )
+            .unwrap();
+        assert_eq!(srv, "blockfield-cp");
+        assert_eq!(orig, "settings.read");
+        assert_eq!(params["name"], "settings.read");
+        assert_eq!(params["arguments"]["includeCatalog"], true);
+
+        // Legacy raw name still resolves via raw_tool_aliases.
+        let (srv, orig, params, _) = server
+            .resolve_tool_call(
+                &id,
+                Some(json!({"name": "blockfield-cp__settings.read", "arguments": {}})),
+                &anon,
+                &None,
+            )
+            .unwrap();
+        assert_eq!(srv, "blockfield-cp");
+        assert_eq!(orig, "settings.read");
+        assert_eq!(params["name"], "settings.read");
+
+        // Unregistering clears both tool_map and raw_tool_aliases for that server.
+        server.unregister_tools("blockfield-cp");
+        assert!(!server.tool_map.contains_key("blockfield-cp__settings_read"));
+        assert!(!server
+            .raw_tool_aliases
+            .contains_key("blockfield-cp__settings.read"));
+        assert!(server.tool_map.contains_key("dokploy__application-one"));
+    }
+
+    #[test]
+    fn sanitization_collisions_are_deterministic_and_order_independent() {
+        let mk = |names: &[&str]| -> Vec<Tool> {
+            names
+                .iter()
+                .map(|n| serde_json::from_value(json!({"name": n})).unwrap())
+                .collect()
+        };
+
+        // 1. Clean tool vs dirty sibling: clean always keeps the unsuffixed name.
+        let mut s_clean_first = test_server_with_configs(&["srv"]);
+        s_clean_first.register_tools("srv", &mk(&["settings_read", "settings.read"]));
+
+        let mut s_dirty_first = test_server_with_configs(&["srv"]);
+        s_dirty_first.register_tools("srv", &mk(&["settings.read", "settings_read"]));
+
+        assert_eq!(s_clean_first.tool_map, s_dirty_first.tool_map);
+        assert_eq!(
+            s_clean_first.tool_map.get("srv__settings_read"),
+            Some(&("srv".to_string(), "settings_read".to_string()))
+        );
+        let dirty_exposed = s_clean_first
+            .tools
+            .iter()
+            .find(|t| t.name != "srv__settings_read")
+            .unwrap()
+            .name
+            .clone();
+        assert!(dirty_exposed.starts_with("srv__settings_read_"));
+        assert!(is_cross_harness_safe(&dirty_exposed));
+        assert_eq!(
+            s_clean_first.tool_map.get(&dirty_exposed),
+            Some(&("srv".to_string(), "settings.read".to_string()))
+        );
+
+        // 2. Two dirty siblings (a.b and a/b): both get deterministic suffixes, order-independent.
+        let mut d1 = test_server_with_configs(&["srv"]);
+        d1.register_tools("srv", &mk(&["a.b", "a/b"]));
+
+        let mut d2 = test_server_with_configs(&["srv"]);
+        d2.register_tools("srv", &mk(&["a/b", "a.b"]));
+
+        assert_eq!(d1.tool_map, d2.tool_map);
+        assert_eq!(d1.tool_map.len(), 2);
+        let mut origs: Vec<&str> = d1.tool_map.values().map(|(_, o)| o.as_str()).collect();
+        origs.sort();
+        assert_eq!(origs, vec!["a.b", "a/b"]);
+    }
+
+    #[test]
+    fn cross_server_sanitized_prefix_collision_preserves_clean_server() {
+        let mk = |name: &str| -> Vec<Tool> {
+            vec![serde_json::from_value(json!({"name": name})).unwrap()]
+        };
+
+        // Order A: dirty server registers BEFORE clean server.
+        let mut a = test_server_with_configs(&["my.srv", "my_srv"]);
+        a.register_tools("my.srv", &mk("ping"));
+        a.register_tools("my_srv", &mk("ping"));
+
+        // Order B: clean server registers BEFORE dirty server.
+        let mut b = test_server_with_configs(&["my.srv", "my_srv"]);
+        b.register_tools("my_srv", &mk("ping"));
+        b.register_tools("my.srv", &mk("ping"));
+
+        assert_eq!(a.tool_map, b.tool_map);
+        assert_eq!(
+            a.tool_map.get("my_srv__ping"),
+            Some(&("my_srv".to_string(), "ping".to_string()))
+        );
+        assert_eq!(a.tool_map.len(), 2);
+        let dirty_key = a
+            .tool_map
+            .iter()
+            .find(|(_, (s, _))| s == "my.srv")
+            .unwrap()
+            .0
+            .clone();
+        assert!(dirty_key.starts_with("my_srv__ping_"));
+        assert!(is_cross_harness_safe(&dirty_key));
+
+        // infer_backend_name resolves a unique sanitized server prefix too.
+        let only_dirty = make_configs(&["my.srv"]);
+        assert_eq!(
+            infer_backend_name("my_srv__ping", &only_dirty),
+            Some("my.srv")
+        );
+        // Exact config match wins when both exist.
+        let both = make_configs(&["my.srv", "my_srv"]);
+        assert_eq!(infer_backend_name("my_srv__ping", &both), Some("my_srv"));
+        assert_eq!(infer_backend_name("my.srv__ping", &both), Some("my.srv"));
+    }
+
+    #[test]
+    fn cache_snapshot_persists_original_dotted_names_and_resanitizes_on_reload() {
+        let mut server = test_server_with_configs(&["blockfield-cp"]);
+        server.config_hashes = hashes(&[("blockfield-cp", "h1")]);
+        server
+            .discovered_backends
+            .insert("blockfield-cp".to_string());
+        let tools: Vec<Tool> = vec![
+            serde_json::from_value(
+                json!({"name": "settings.read", "description": "Read settings"}),
+            )
+            .unwrap(),
+            serde_json::from_value(json!({"name": "settings.read", "description": "Duplicate"}))
+                .unwrap(),
+        ];
+        server.register_tools("blockfield-cp", &tools);
+
+        let entries = server.snapshot_cache_entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1.tools.len(), 1);
+        assert_eq!(entries[0].1.tools[0].name, "settings.read");
+
+        // Reloading from cached original names re-sanitizes consistently.
+        let mut reloaded = test_server_with_configs(&["blockfield-cp"]);
+        reloaded.register_tools("blockfield-cp", &entries[0].1.tools);
+        assert_eq!(reloaded.tools.len(), 1);
+        assert_eq!(reloaded.tools[0].name, "blockfield-cp__settings_read");
+        assert_eq!(
+            reloaded.tool_map.get("blockfield-cp__settings_read"),
+            Some(&("blockfield-cp".to_string(), "settings.read".to_string()))
+        );
     }
 }
