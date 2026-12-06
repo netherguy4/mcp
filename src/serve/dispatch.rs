@@ -283,7 +283,10 @@ pub(crate) async fn dispatch_request(
                 audit_logger = Arc::clone(&p.audit);
                 cancel_registry = Arc::clone(&p.cancel_registry);
                 match req.params.as_ref().and_then(|v| v.get("name")) {
-                    Some(Value::String(name)) if !p.tool_map.contains_key(name) => {
+                    Some(Value::String(name))
+                        if !p.tool_map.contains_key(name)
+                            && !p.raw_tool_aliases.contains_key(name) =>
+                    {
                         match infer_backend_name(name, &p.configs) {
                             Some(backend) if p.is_backend_undiscovered(backend) => {
                                 DiscoveryAction::Single(backend.to_string())
@@ -3068,5 +3071,120 @@ mod tests {
         );
         // Never the payload itself — those answers routinely hold secrets.
         assert!(!recorded.to_string().contains("hunter2"));
+    }
+
+    #[tokio::test]
+    async fn test_dotted_tools_list_and_call_round_trip() {
+        use axum::extract::State;
+        use axum::routing::post;
+
+        let seen: SeenParams = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .route(
+                "/",
+                post(|State(seen): State<SeenParams>, body: String| async move {
+                    let msg: Value = serde_json::from_str(&body).unwrap();
+                    let Some(id) = msg.get("id").cloned() else {
+                        return axum::Json(Value::Null);
+                    };
+                    let params = msg.get("params").cloned().unwrap_or(json!({}));
+                    let result = match msg["method"].as_str().unwrap() {
+                        "initialize" => json!({
+                            "protocolVersion": crate::protocol::PROTOCOL_VERSION_LEGACY,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "cp-stub", "version": "0"}
+                        }),
+                        "tools/list" => json!({
+                            "tools": [
+                                {"name": "command", "inputSchema": {"type": "object"}},
+                                {"name": "settings.read", "inputSchema": {"type": "object"}},
+                                {"name": "ai.keys.list", "inputSchema": {"type": "object"}}
+                            ]
+                        }),
+                        "tools/call" => {
+                            seen.lock().await.push(params.clone());
+                            json!({"content": [{"type": "text", "text": params["name"].as_str().unwrap()}]})
+                        }
+                        other => panic!("unexpected method {other}"),
+                    };
+                    axum::Json(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                }),
+            )
+            .with_state(Arc::clone(&seen));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let url = format!("http://{addr}/");
+
+        let mut server = test_server();
+        server.configs.insert(
+            "blockfield-cp".to_string(),
+            serde_json::from_value(json!({"url": url})).unwrap(),
+        );
+        let proxy = Arc::new(Mutex::new(server));
+        let anon = AuthIdentity::anonymous();
+
+        // 1. tools/list discovers the backend and exposes only [A-Za-z0-9_-] tool names.
+        let list_resp = dispatch_request(
+            &proxy,
+            JsonRpcRequest::new(1, "tools/list", None),
+            &anon,
+            &None,
+            "test",
+            false,
+        )
+        .await;
+        let names: Vec<String> = list_resp.result.unwrap()["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "blockfield-cp__ai_keys_list",
+                "blockfield-cp__command",
+                "blockfield-cp__settings_read",
+            ]
+        );
+
+        // 2. tools/call with sanitized name forwards original dotted name upstream.
+        let call_sanitized = dispatch_request(
+            &proxy,
+            JsonRpcRequest::new(
+                2,
+                "tools/call",
+                Some(json!({"name": "blockfield-cp__settings_read", "arguments": {}})),
+            ),
+            &anon,
+            &None,
+            "test",
+            false,
+        )
+        .await;
+        assert!(call_sanitized.error.is_none(), "{call_sanitized:?}");
+
+        // 3. tools/call with legacy raw dotted name also forwards original dotted name upstream.
+        let call_legacy = dispatch_request(
+            &proxy,
+            JsonRpcRequest::new(
+                3,
+                "tools/call",
+                Some(json!({"name": "blockfield-cp__settings.read", "arguments": {}})),
+            ),
+            &anon,
+            &None,
+            "test",
+            false,
+        )
+        .await;
+        assert!(call_legacy.error.is_none(), "{call_legacy:?}");
+
+        let observed = seen.lock().await;
+        assert_eq!(observed.len(), 2);
+        assert_eq!(observed[0]["name"], "settings.read");
+        assert_eq!(observed[1]["name"], "settings.read");
     }
 }
